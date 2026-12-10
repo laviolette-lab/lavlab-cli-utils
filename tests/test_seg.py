@@ -14,12 +14,12 @@ nib = pytest.importorskip("nibabel")
 pydicom = pytest.importorskip("pydicom")
 
 from lavlab.seg import (  # noqa: E402
+    _get_dicom_seg_affine,
     dcmseg_to_nifti,
     flip_based_on_affine,
     format_output_path,
     get_affine_from_nifti,
     nifti_to_dcmseg,
-    _get_dicom_seg_affine,
 )
 
 
@@ -215,9 +215,7 @@ def test_dcmseg_to_nifti_without_reference_uses_seg_shape_and_geometry(tmp_path)
         assert np.allclose(image.affine, expected_affine)
 
 
-def test_dcmseg_to_nifti_without_reference_requires_seg_geometry(
-    tmp_path, monkeypatch
-):
+def test_dcmseg_to_nifti_without_reference_requires_seg_geometry(tmp_path, monkeypatch):
     import lavlab.seg as seg_module
 
     class SegWithoutGeometry:
@@ -271,9 +269,7 @@ def _seg_geometry_dataset(positions, orientations=None):
 
 
 def test_dicom_seg_affine_rejects_irregular_slice_spacing():
-    seg, source_uids = _seg_geometry_dataset(
-        [[0, 0, 0], [0, 0, 1], [0, 0, 3]]
-    )
+    seg, source_uids = _seg_geometry_dataset([[0, 0, 0], [0, 0, 1], [0, 0, 3]])
 
     with pytest.raises(ValueError, match="slice positions are irregular"):
         _get_dicom_seg_affine(seg, source_uids)
