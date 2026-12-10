@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for lavlab.seg -- skipped if pydicom isn't installed."""
 
+import json
 import os
 import subprocess
 
@@ -18,6 +19,7 @@ from lavlab.seg import (  # noqa: E402
     format_output_path,
     get_affine_from_nifti,
     nifti_to_dcmseg,
+    _get_dicom_seg_affine,
 )
 
 
@@ -123,6 +125,168 @@ def test_nifti_to_dcmseg_round_trips_through_dcmseg_to_nifti(tmp_path):
     direction = recovered_image.affine[:3, :3]
     direction /= np.linalg.norm(direction, axis=0)
     assert np.allclose(direction.T @ direction, np.eye(3), atol=1e-6)
+
+    no_reference_dir = tmp_path / "no_reference"
+    no_reference_paths = dcmseg_to_nifti(str(seg_path), None, str(no_reference_dir))
+    assert len(no_reference_paths) == 1
+    no_reference_image = nib.load(no_reference_paths[0])
+    no_reference_xyz = np.asanyarray(no_reference_image.dataobj)
+    assert np.array_equal(no_reference_xyz.transpose(2, 1, 0) > 0, mask > 0)
+    assert np.allclose(no_reference_image.affine, nib.load(str(mask_path)).affine)
+
+
+def test_dcmseg_to_nifti_without_reference_uses_seg_shape_and_geometry(tmp_path):
+    rows, cols, slices = 6, 10, 3
+    dicom_dir = tmp_path / "dicom"
+    dicom_dir.mkdir()
+    _write_synthetic_series(dicom_dir, rows, cols, slices)
+
+    # Exercise non-unit pixel/slice spacing and a rotated in-plane orientation.
+    root_half = np.sqrt(0.5)
+    orientation = [root_half, root_half, 0, -root_half, root_half, 0]
+    for z, path in enumerate(sorted(dicom_dir.glob("*.dcm"))):
+        source = pydicom.dcmread(path)
+        source.ImageOrientationPatient = orientation
+        source.PixelSpacing = [2.0, 3.0]
+        source.SliceThickness = 2.5
+        source.SpacingBetweenSlices = 2.5
+        source.ImagePositionPatient = [10.0 + 0.5 * z, 20.0 - 0.25 * z, z * 2.5]
+        source.save_as(path, enforce_file_format=True)
+
+    mask = np.ones((slices, rows, cols), dtype=np.uint8)
+    mask[2, 5:7, 4:6] = 2
+    mask_path = tmp_path / "labels.nii.gz"
+    _write_nii_from_zyx(mask_path, mask)
+    template = {
+        "segments": [
+            {
+                "label": label,
+                "category": {
+                    "value": "123037004",
+                    "scheme": "SCT",
+                    "meaning": "Anatomical Structure",
+                },
+                "type": {
+                    "value": code,
+                    "scheme": "99TEST",
+                    "meaning": label,
+                },
+                "algorithm_type": "MANUAL",
+            }
+            for label, code in (("First", "1"), ("Second", "2"))
+        ]
+    }
+    template_path = tmp_path / "segments.json"
+    template_path.write_text(json.dumps(template), encoding="utf-8")
+    seg_path = tmp_path / "seg.dcm"
+    nifti_to_dcmseg(
+        str(mask_path), str(dicom_dir), str(seg_path), template_path=str(template_path)
+    )
+
+    seg = pydicom.dcmread(seg_path)
+    assert seg.Rows == rows
+    assert seg.Columns == cols
+    assert [
+        item.SegmentNumber for item in seg.SegmentSequence if item.SegmentNumber
+    ] == [1, 2]
+
+    output_dir = tmp_path / "nifti"
+    output_paths = dcmseg_to_nifti(str(seg_path), None, str(output_dir))
+    assert {os.path.basename(path) for path in output_paths} == {
+        "seg_1_First.nii.gz",
+        "seg_2_Second.nii.gz",
+    }
+
+    expected_affine = np.array(
+        [
+            [-root_half * 3, root_half * 2, -0.5, -10],
+            [-root_half * 3, -root_half * 2, 0.25, -20],
+            [0, 0, 2.5, 0],
+            [0, 0, 0, 1],
+        ]
+    )
+    assert len(output_paths) == 2
+    for path, segment_number in zip(output_paths, (1, 2), strict=True):
+        image = nib.load(path)
+        output_data = np.asanyarray(image.dataobj).transpose(2, 1, 0)
+        assert image.shape == (cols, rows, slices)
+        assert output_data.dtype == np.uint8
+        assert np.array_equal(output_data > 0, mask == segment_number)
+        assert np.allclose(image.affine, expected_affine)
+
+
+def test_dcmseg_to_nifti_without_reference_requires_seg_geometry(
+    tmp_path, monkeypatch
+):
+    import lavlab.seg as seg_module
+
+    class SegWithoutGeometry:
+        def get_source_image_uids(self):
+            return []
+
+    seg_path = tmp_path / "seg.dcm"
+    seg_path.touch()
+    monkeypatch.setattr(seg_module, "read_seg", lambda _path: SegWithoutGeometry())
+
+    with pytest.raises(ValueError, match="DICOM SEG geometry is unavailable"):
+        dcmseg_to_nifti(str(seg_path), None, str(tmp_path / "out"))
+
+
+def _seg_geometry_dataset(positions, orientations=None):
+    from pydicom.dataset import Dataset
+    from pydicom.sequence import Sequence
+
+    shared = Dataset()
+    orientation = Dataset()
+    orientation.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+    measures = Dataset()
+    measures.PixelSpacing = [1, 1]
+    measures.SpacingBetweenSlices = 1
+    shared.PlaneOrientationSequence = Sequence([orientation])
+    shared.PixelMeasuresSequence = Sequence([measures])
+
+    frames = []
+    source_uids = []
+    for index, position in enumerate(positions):
+        frame = Dataset()
+        frame_position = Dataset()
+        frame_position.ImagePositionPatient = position
+        frame.PlanePositionSequence = Sequence([frame_position])
+        derivation = Dataset()
+        source_image = Dataset()
+        source_image.ReferencedSOPInstanceUID = f"1.2.3.{index + 1}"
+        derivation.SourceImageSequence = Sequence([source_image])
+        frame.DerivationImageSequence = Sequence([derivation])
+        if orientations:
+            frame_orientation = Dataset()
+            frame_orientation.ImageOrientationPatient = orientations[index]
+            frame.PlaneOrientationSequence = Sequence([frame_orientation])
+        frames.append(frame)
+        source_uids.append(source_image.ReferencedSOPInstanceUID)
+
+    seg = Dataset()
+    seg.SharedFunctionalGroupsSequence = Sequence([shared])
+    seg.PerFrameFunctionalGroupsSequence = Sequence(frames)
+    return seg, source_uids
+
+
+def test_dicom_seg_affine_rejects_irregular_slice_spacing():
+    seg, source_uids = _seg_geometry_dataset(
+        [[0, 0, 0], [0, 0, 1], [0, 0, 3]]
+    )
+
+    with pytest.raises(ValueError, match="slice positions are irregular"):
+        _get_dicom_seg_affine(seg, source_uids)
+
+
+def test_dicom_seg_affine_rejects_inconsistent_frame_orientation():
+    seg, source_uids = _seg_geometry_dataset(
+        [[0, 0, 0], [0, 0, 1]],
+        orientations=[[1, 0, 0, 0, 1, 0], [0, 1, 0, -1, 0, 0]],
+    )
+
+    with pytest.raises(ValueError, match="inconsistent orientations"):
+        _get_dicom_seg_affine(seg, source_uids)
 
 
 def test_onefile_binary_seg_conversions_when_configured(tmp_path):
@@ -249,7 +413,7 @@ def test_dcmseg_to_nifti_missing_dicom_seg_raises(tmp_path):
         )
 
 
-def test_dcmseg_to_nifti_missing_reference_nifti_raises(tmp_path):
+def test_dcmseg_to_nifti_missing_supplied_reference_nifti_raises(tmp_path):
     fake_seg = tmp_path / "seg.dcm"
     fake_seg.write_bytes(b"not a real dicom seg")
 

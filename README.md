@@ -663,15 +663,17 @@ problems that multiprocessing with Ice brings on macOS.
 ### `lavlab seg dcm2nii` / `nii2dcm` -- DICOM SEG <-> NIfTI
 
 ```sh
-lavlab seg dcm2nii segmentation.dcm reference.nii.gz --out ./out/
+lavlab seg dcm2nii segmentation.dcm --out ./out/
 lavlab seg nii2dcm mask.nii.gz ./dicom_series/ --out ./mask_seg.dcm --label "Tumor" --comment "reviewed by X"
 ```
 
 Local file conversion; neither direction talks to OMERO.
 
-`dcm2nii` splits a DICOM SEG object into one NIfTI file per segment,
-aligned to a reference NIfTI image, named
-`<reference-stem>_<segment-number>_<segment-name>.nii.gz`. Including the
+`dcm2nii` splits a DICOM SEG object into one NIfTI file per segment. A
+reference NIfTI is optional: when supplied, its geometry is used to align
+the output; otherwise, geometry stored in the DICOM SEG is used. Without a
+reference, files are named
+`<dicom-seg-stem>_<segment-number>_<segment-name>.nii.gz`. Including the
 DICOM segment number keeps outputs distinct when segments share a name.
 
 `nii2dcm` writes a NIfTI label mask back out as a DICOM SEG object.
@@ -821,8 +823,9 @@ ever leave your machine.
 - **A third-party reader cannot open a DICOM SEG file `lavlab seg nii2dcm`
   wrote.** This command writes the DICOM `LABELMAP` segmentation type. Make
   sure the other reader supports that type; `lavlab seg dcm2nii` reads the
-  file through `highdicom` and uses the reference NIfTI geometry when the
-  SEG doesn't carry per-frame geometry.
+  file through `highdicom`. It uses the reference NIfTI geometry when given
+  and falls back to the SEG geometry otherwise; a reference is required if
+  the SEG doesn't carry geometry.
 - **`Image N: OMERO could not read this image's pixels`** (an
   `omero.ResourceError`, "Error instantiating pixel buffer"). The image's
   file is missing or corrupt on the OMERO server -- nothing on your side

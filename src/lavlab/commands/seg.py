@@ -5,7 +5,7 @@
 
 Local file conversion only; neither direction talks to OMERO.
 
-    lavlab seg dcm2nii mask.dcm reference.nii.gz --out ./out/
+    lavlab seg dcm2nii mask.dcm --out ./out/
     lavlab seg nii2dcm mask.nii.gz ./dicom_series/ --out ./mask.dcm
 """
 
@@ -39,12 +39,12 @@ def add_parser(subparsers) -> None:
         seg_subparsers,
         "dcm2nii",
         help="Split a DICOM SEG file into one NIfTI mask per segment.",
-        usage="%(prog)s DICOM_SEG REFERENCE_NIFTI -o DIR",
-        description="Split a DICOM SEG file into one NIfTI mask per segment, "
-        "aligned to\nREFERENCE_NIFTI (the NIfTI image the segmentation was drawn "
-        "on).\nFiles are named <reference name>_<segment number>_<segment "
-        "type>.nii.gz.",
-        epilog="Example:\n  lavlab seg dcm2nii mask.dcm t2.nii.gz -o ./out/",
+        usage="%(prog)s DICOM_SEG [REFERENCE_NIFTI] -o DIR",
+        description="Split a DICOM SEG file into one NIfTI mask per segment. "
+        "When\nREFERENCE_NIFTI is supplied, outputs are aligned to it; otherwise "
+        "the\nDICOM SEG geometry is used.",
+        epilog="Examples:\n  lavlab seg dcm2nii mask.dcm -o ./out/\n"
+        "  lavlab seg dcm2nii mask.dcm t2.nii.gz -o ./out/",
     )
     dcm2nii.add_argument(
         "dicom_seg", metavar="DICOM_SEG", help="The DICOM SEG file to split."
@@ -52,7 +52,9 @@ def add_parser(subparsers) -> None:
     dcm2nii.add_argument(
         "reference_nifti",
         metavar="REFERENCE_NIFTI",
-        help="The NIfTI image the segmentation applies to.",
+        nargs="?",
+        help="Optional NIfTI image the segmentation applies to; if omitted, use "
+        "geometry stored in the DICOM SEG.",
     )
     dcm2nii.add_argument(
         "-o",

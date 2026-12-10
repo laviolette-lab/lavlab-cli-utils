@@ -6,7 +6,7 @@
 Two independent directions live here:
 
 * :func:`dcmseg_to_nifti` -- split a DICOM SEG file into one NIfTI file per
-  segment, aligned to a reference NIfTI image.
+  segment, using a reference NIfTI image when supplied or SEG geometry otherwise.
 * :func:`nifti_to_dcmseg` -- write a single NIfTI label mask back out as a
   DICOM SEG object, using a reference DICOM series for the geometry/
   patient/study metadata a NIfTI file does not carry.
@@ -115,81 +115,168 @@ def get_affine_from_nifti(image: SpatialImage) -> np.ndarray:
 def _get_dicom_seg_affine(
     seg_data: pydicom.Dataset, source_uids: Sequence[str] | None = None
 ) -> np.ndarray | None:
-    """Read DICOM SEG geometry in the source-stack voxel order."""
+    """Read regular DICOM SEG geometry in the source-stack voxel order.
+
+    Returns ``None`` when required geometry is absent and raises ``ValueError``
+    when the available geometry is malformed or cannot be represented by one
+    affine.
+    """
     per_frame = getattr(seg_data, "PerFrameFunctionalGroupsSequence", [])
     shared = getattr(seg_data, "SharedFunctionalGroupsSequence", [])
 
-    def first_item(sequence_name: str):
-        for group in [*per_frame[:1], *shared[:1]]:
-            sequence = getattr(group, sequence_name, None)
+    def item_for(group, sequence_name: str):
+        sequence = getattr(group, sequence_name, None)
+        if sequence:
+            return sequence[0]
+        if shared:
+            sequence = getattr(shared[0], sequence_name, None)
             if sequence:
                 return sequence[0]
         return None
 
-    orientation = first_item("PlaneOrientationSequence")
-    measures = first_item("PixelMeasuresSequence")
+    orientation = next(
+        (
+            item
+            for group in per_frame
+            if (item := item_for(group, "PlaneOrientationSequence"))
+        ),
+        item_for(shared[0], "PlaneOrientationSequence") if shared else None,
+    )
+    measures = next(
+        (
+            item
+            for group in per_frame
+            if (item := item_for(group, "PixelMeasuresSequence"))
+        ),
+        item_for(shared[0], "PixelMeasuresSequence") if shared else None,
+    )
     if orientation is None or measures is None:
         return None
 
     iop = np.asarray(orientation.ImageOrientationPatient, dtype=float)
     pixel_spacing = np.asarray(measures.PixelSpacing, dtype=float)
     if iop.shape != (6,) or pixel_spacing.shape != (2,):
-        return None
+        raise ValueError("DICOM SEG has invalid orientation or pixel spacing")
+    if not np.all(np.isfinite(iop)) or not np.all(np.isfinite(pixel_spacing)):
+        raise ValueError("DICOM SEG orientation and pixel spacing must be finite")
+    if np.any(pixel_spacing <= 0):
+        raise ValueError("DICOM SEG pixel spacing must be positive")
 
     row_direction, column_direction = iop[:3], iop[3:]
+    if (
+        not np.isclose(np.linalg.norm(row_direction), 1.0, atol=1e-4)
+        or not np.isclose(np.linalg.norm(column_direction), 1.0, atol=1e-4)
+        or not np.isclose(np.dot(row_direction, column_direction), 0.0, atol=1e-4)
+    ):
+        raise ValueError("DICOM SEG orientation vectors must be unit and orthogonal")
+
+    for group in per_frame:
+        frame_orientation = item_for(group, "PlaneOrientationSequence")
+        frame_measures = item_for(group, "PixelMeasuresSequence")
+        if frame_orientation is not None and not np.allclose(
+            np.asarray(frame_orientation.ImageOrientationPatient, dtype=float),
+            iop,
+            atol=1e-4,
+            rtol=0.0,
+        ):
+            raise ValueError("DICOM SEG frames have inconsistent orientations")
+        if frame_measures is not None:
+            frame_spacing = np.asarray(frame_measures.PixelSpacing, dtype=float)
+            if frame_spacing.shape != (2,) or not np.allclose(
+                frame_spacing, pixel_spacing, atol=1e-4, rtol=0.0
+            ):
+                raise ValueError("DICOM SEG frames have inconsistent pixel spacing")
+
     slice_direction = np.cross(row_direction, column_direction)
-    slice_spacing = float(
-        cast(
-            "float",
-            getattr(measures, "SpacingBetweenSlices", None)
-            or getattr(measures, "SliceThickness", 1.0),
-        )
+    nominal_spacing_value = getattr(measures, "SpacingBetweenSlices", None)
+    if nominal_spacing_value is None:
+        nominal_spacing_value = getattr(measures, "SliceThickness", None)
+    nominal_spacing = (
+        float(nominal_spacing_value) if nominal_spacing_value is not None else None
     )
-    slice_step = slice_direction * slice_spacing
-    first_position = None
-    if source_uids:
-        indexes, positions = [], []
-        uid_indexes = {uid: index for index, uid in enumerate(source_uids)}
-        for group in per_frame:
-            position = getattr(group, "PlanePositionSequence", None)
-            derivation = getattr(group, "DerivationImageSequence", None)
-            if not position or not derivation:
-                continue
-            source_images = getattr(derivation[0], "SourceImageSequence", None)
-            if not source_images:
-                continue
-            index = uid_indexes.get(source_images[0].ReferencedSOPInstanceUID)
+    if nominal_spacing is not None and (
+        not np.isfinite(nominal_spacing) or nominal_spacing <= 0
+    ):
+        raise ValueError("DICOM SEG slice spacing must be finite and positive")
+    slice_step = slice_direction * (nominal_spacing or 1.0)
+
+    uid_indexes = {uid: index for index, uid in enumerate(source_uids or [])}
+    positions_by_index: dict[int, list[np.ndarray]] = {}
+    for group in per_frame:
+        position_item = item_for(group, "PlanePositionSequence")
+        if position_item is None:
+            continue
+        position = np.asarray(position_item.ImagePositionPatient, dtype=float)
+        if position.shape != (3,) or not np.all(np.isfinite(position)):
+            raise ValueError("DICOM SEG frame positions must be finite 3D coordinates")
+
+        derivation = getattr(group, "DerivationImageSequence", None)
+        source_images = (
+            getattr(derivation[0], "SourceImageSequence", None) if derivation else None
+        )
+        if source_images:
+            source_uid = source_images[0].ReferencedSOPInstanceUID
+            index = uid_indexes.get(source_uid)
             if index is not None:
-                indexes.append(index)
-                positions.append(
-                    np.asarray(position[0].ImagePositionPatient, dtype=float)
-                )
-        if indexes and len(set(indexes)) > 1:
-            design = np.column_stack(
-                (np.asarray(indexes, dtype=float), np.ones(len(indexes)))
+                positions_by_index.setdefault(index, []).append(position)
+
+    # Duplicate segment frames may reference the same source slice. Their
+    # image positions must agree before reducing them to one stack position.
+    unique_positions: dict[int, np.ndarray] = {}
+    for index, frame_positions in positions_by_index.items():
+        first = frame_positions[0]
+        if any(
+            not np.allclose(pos, first, atol=1e-3, rtol=0.0)
+            for pos in frame_positions[1:]
+        ):
+            raise ValueError("DICOM SEG frames disagree on a source slice position")
+        unique_positions[index] = first
+
+    first_position = None
+    if len(unique_positions) >= 2:
+        indexes = np.asarray(sorted(unique_positions), dtype=float)
+        positions = np.asarray([unique_positions[int(index)] for index in indexes])
+        design = np.column_stack((indexes, np.ones(len(indexes))))
+        slice_step, first_position = np.linalg.lstsq(design, positions, rcond=None)[0]
+        residuals = positions - (design @ np.vstack((slice_step, first_position)))
+        derived_spacing = abs(float(np.dot(slice_step, slice_direction)))
+        tolerance = max(1e-3, derived_spacing * 1e-3)
+        if np.max(np.linalg.norm(residuals, axis=1)) > tolerance:
+            raise ValueError(
+                "DICOM SEG slice positions are irregular; one NIfTI affine cannot "
+                "represent them"
             )
-            slice_step, first_position = np.linalg.lstsq(
-                design, np.asarray(positions), rcond=None
-            )[0]
+    elif unique_positions:
+        if nominal_spacing is None:
+            raise ValueError(
+                "DICOM SEG slice spacing is unavailable for a single-slice SEG"
+            )
+        first_index, position = next(iter(unique_positions.items()))
+        first_position = position - slice_step * first_index
+    elif source_uids and len(source_uids) > 1:
+        raise ValueError(
+            "DICOM SEG frame positions cannot be matched to the source slice order"
+        )
 
     if first_position is None:
-        position = first_item("PlanePositionSequence")
-        if position is None:
+        if nominal_spacing is None:
+            raise ValueError("DICOM SEG slice spacing is unavailable")
+        position_item = next(
+            (
+                item
+                for group in per_frame
+                if (item := item_for(group, "PlanePositionSequence"))
+            ),
+            item_for(shared[0], "PlanePositionSequence") if shared else None,
+        )
+        if position_item is None:
             return None
-        first_position = np.asarray(position.ImagePositionPatient, dtype=float)
-        if source_uids and per_frame:
-            derivation = getattr(per_frame[0], "DerivationImageSequence", None)
-            source_images = (
-                getattr(derivation[0], "SourceImageSequence", None)
-                if derivation
-                else None
-            )
-            if source_images:
-                source_index = uid_indexes.get(
-                    source_images[0].ReferencedSOPInstanceUID
-                )
-                if source_index is not None:
-                    first_position -= slice_step * source_index
+        first_position = np.asarray(position_item.ImagePositionPatient, dtype=float)
+        if first_position.shape != (3,) or not np.all(np.isfinite(first_position)):
+            raise ValueError("DICOM SEG frame positions must be finite 3D coordinates")
+        if unique_positions:
+            first_index = next(iter(unique_positions))
+            first_position -= slice_step * first_index
 
     affine_lps = np.eye(4)
     affine_lps[:3, 0] = row_direction * pixel_spacing[1]
@@ -273,46 +360,54 @@ def split_seg_channels(
         yield segment_number, pixels
 
 
-def dcmseg_to_nifti(dicom_seg_path: str, nii_path: str, output_dir: str) -> list[str]:
+def dcmseg_to_nifti(
+    dicom_seg_path: str, nii_path: str | None, output_dir: str
+) -> list[str]:
     """Split a DICOM SEG file into one NIfTI file per segment.
 
     :param dicom_seg_path: path to the DICOM SEG file
     :type dicom_seg_path: str
-    :param nii_path: path to the reference NIfTI image the segmentation applies to
-    :type nii_path: str
+    :param nii_path: optional reference NIfTI image the segmentation applies to
+    :type nii_path: str | None
     :param output_dir: directory to write the per-segment NIfTI files into
     :type output_dir: str
-    :raises FileNotFoundError: if the DICOM SEG or reference NIfTI is missing
-    :raises ValueError: if a segment's pixel array does not match the reference image's size
+    :raises FileNotFoundError: if the DICOM SEG or supplied reference NIfTI is missing
+    :raises ValueError: if required SEG geometry is missing, or a segment's pixel
+        array does not match the reference image's size
     :return: the written file paths, one per segment
     :rtype: list[str]
     """
     if not os.path.isfile(dicom_seg_path):
         raise FileNotFoundError(f"DICOM SEG file not found: {dicom_seg_path}")
-    if not os.path.isfile(nii_path):
+    if nii_path is not None and not os.path.isfile(nii_path):
         raise FileNotFoundError(f"reference NIfTI file not found: {nii_path}")
     os.makedirs(output_dir, exist_ok=True)
 
     dicom_seg = read_seg(dicom_seg_path)  # pixel channels are (z, y, x)
-    nii = read_nii(nii_path)  # nibabel voxel arrays are (x, y, z)
     source_uids = [item[2] for item in dicom_seg.get_source_image_uids()]
-    if len(nii.shape) != 3:
-        raise ValueError(f"reference NIfTI must be 3D, got shape {nii.shape}")
-    reference_affine = get_affine_from_nifti(nii)
     seg_affine = _get_dicom_seg_affine(dicom_seg, source_uids)
     if seg_affine is None:
+        if nii_path is None:
+            raise ValueError(
+                "DICOM SEG geometry is unavailable; provide a reference NIfTI"
+            )
         log.info(
             "DICOM SEG geometry is unavailable; using the reference NIfTI's geometry."
         )
-        seg_affine = get_affine_from_nifti(nii)
+        seg_affine = get_affine_from_nifti(read_nii(nii_path))
+
+    nii = read_nii(nii_path) if nii_path is not None else None
+    if nii is not None and len(nii.shape) != 3:
+        raise ValueError(f"reference NIfTI must be 3D, got shape {nii.shape}")
+    reference_affine = get_affine_from_nifti(nii) if nii is not None else seg_affine
 
     segments_by_number = {
         segment.SegmentNumber: segment for segment in dicom_seg.SegmentSequence
     }
 
     out_paths = []
-    nii_basename = Path(nii_path).name
-    for suffix in (".nii.gz", ".nii"):
+    nii_basename = Path(nii_path or dicom_seg_path).name
+    for suffix in (".nii.gz", ".nii", ".dcm"):
         if nii_basename.lower().endswith(suffix):
             nii_basename = nii_basename[: -len(suffix)]
             break
@@ -325,7 +420,7 @@ def dcmseg_to_nifti(dicom_seg_path: str, nii_path: str, output_dir: str) -> list
                 f"{segment_number}"
             )
         nii_data = np.transpose(seg_channel, (2, 1, 0))
-        if nii_data.shape != nii.shape[:3]:
+        if nii is not None and nii_data.shape != nii.shape[:3]:
             raise ValueError(
                 f"segmentation size {nii_data.shape} does not match "
                 f"NIfTI size {nii.shape[:3]}"
@@ -339,7 +434,7 @@ def dcmseg_to_nifti(dicom_seg_path: str, nii_path: str, output_dir: str) -> list
             nii_data,
             output_affine,
             channel_output_path,
-            cast(nib.Nifti1Header, nii.header),
+            cast(nib.Nifti1Header, nii.header) if nii is not None else None,
         )
         out_paths.append(channel_output_path)
 

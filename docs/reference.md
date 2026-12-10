@@ -595,14 +595,16 @@ lavlab geojson export --out DIR [--image ID | --dataset ID | --project ID]
 | `--overwrite` | Allow replacing an existing output file |
 | `--dry-run` | Report only; nothing written |
 
-### `lavlab seg dcm2nii <dicom_seg> <reference_nifti>`
+### `lavlab seg dcm2nii <dicom_seg> [reference_nifti]`
 
 ```
-lavlab seg dcm2nii DICOM_SEG REFERENCE_NIFTI -o OUTPUT_DIR
+lavlab seg dcm2nii DICOM_SEG [REFERENCE_NIFTI] -o OUTPUT_DIR
 ```
 
-Splits a DICOM SEG file into one NIfTI file per segment, aligned to
-`REFERENCE_NIFTI`. Does not talk to OMERO -- no credential flags.
+Splits a DICOM SEG file into one NIfTI file per segment. When
+`REFERENCE_NIFTI` is provided, outputs are aligned to it; otherwise, the
+converter uses geometry stored in the DICOM SEG. If the SEG lacks geometry,
+provide a reference NIfTI. Does not talk to OMERO -- no credential flags.
 
 ### `lavlab seg nii2dcm <nifti_mask> <reference_dicom_dir>`
 
@@ -702,7 +704,7 @@ from lavlab.seg import dcmseg_to_nifti, nifti_to_dcmseg
 
 | Function | Signature |
 |---|---|
-| `dcmseg_to_nifti` | `(dicom_seg_path, nii_path, output_dir) -> list[str]` |
+| `dcmseg_to_nifti` | `(dicom_seg_path, nii_path, output_dir) -> list[str]` (`nii_path` may be `None`) |
 | `nifti_to_dcmseg` | `(nifti_mask_path, reference_dicom_dir, output_path, template_path=None, segment_label=None, patient_comment=None) -> str` |
 
 Both raise `FileNotFoundError` for missing inputs and `ValueError` for
